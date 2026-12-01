@@ -1,3 +1,4 @@
+import { drawTimelineTransition } from './timelineTransition';
 import {
   Input,
   Output,
@@ -2513,6 +2514,7 @@ export function drawFrame(
     drawBlurRegions(ctx, items, ms, outW, outH);
   }
 
+  drawTimelineTransition(ctx, items, ms, outW, outH);
   if (activeAnnotation && activeAnnotation.text) {
     drawAnnotation(ctx, activeAnnotation, outW, outH);
   }

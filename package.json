@@ -1,7 +1,7 @@
 {
   "name": "reframe",
   "private": true,
-  "version": "0.6.5",
+  "version": "0.6.5-custom.5",
   "description": "Reframe — cross-platform screen recorder + post-recording editor (Linux/Windows/macOS).",
   "author": {
     "name": "Pavan Joshi",
@@ -40,11 +40,13 @@
     "package": "npm run build && electron-builder",
     "package:linux": "npm run build && electron-builder --linux",
     "package:win": "npm run build && electron-builder --win",
-    "package:mac": "node scripts/setup-mac.mjs && npm run build && electron-builder --mac"
+    "package:mac": "node scripts/setup-mac.mjs && npm run build && electron-builder --mac",
+    "test": "node --test tests/features.test.mjs"
   },
   "dependencies": {
     "electron-updater": "^6.8.9",
     "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0",
     "fix-webm-duration": "^1.0.6",
     "gifenc": "^1.0.3",
     "lucide-react": "^0.460.0",
@@ -75,29 +77,25 @@
     "url": "https://github.com/pavanjoshi914/Reframe.git"
   },
   "build": {
-    "appId": "app.reframe.desktop",
-    "productName": "Reframe",
+    "appId": "app.reframe.custom",
+    "productName": "Reframe Custom",
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
       "assets/**/*",
       "electron/native/**/*",
-      "node_modules/ffmpeg-static/**/*"
+      "node_modules/ffmpeg-static/**/*",
+      "node_modules/ffprobe-static/**/*"
     ],
     "asarUnpack": [
       "electron/native/**/*",
-      "node_modules/ffmpeg-static/**/*"
+      "node_modules/ffmpeg-static/**/*",
+      "node_modules/ffprobe-static/**/*"
     ],
     "directories": {
       "output": "release"
     },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "pavanjoshi914",
-        "repo": "Reframe"
-      }
-    ],
+    "publish": [],
     "linux": {
       "target": [
         "AppImage",
@@ -145,7 +143,8 @@
           "from": "electron/cursor-kind.ps1",
           "to": "cursor-kind.ps1"
         }
-      ]
+      ],
+      "signAndEditExecutable": false
     },
     "mac": {
       "target": "dmg",
@@ -161,7 +160,8 @@
           "to": "cursor-kind"
         }
       ]
-    }
+    },
+    "npmRebuild": false
   },
   "allowScripts": {
     "electron@33.4.11": true,

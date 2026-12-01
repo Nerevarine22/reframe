@@ -117,6 +117,12 @@ export type ExportRequest = {
 };
 
 export type Api = {
+  openVideoJoiner: (recording?: RecordingMeta) => Promise<void>;
+  getVideoJoinInitialClips: () => Promise<RecordingMeta[]>;
+  pickJoinVideos: () => Promise<RecordingMeta[]>;
+  joinRecordings: (recordings: RecordingMeta[], sessionSegments?: boolean, transition?: import('./joinTransition').JoinTransition) => Promise<RecordingMeta>;
+  cancelVideoJoin: () => Promise<void>;
+  onVideoJoinProgress: (cb: (percent: number) => void) => () => void;
   getSources: () => Promise<DesktopSource[]>;
   getDisplays: () => Promise<DisplayInfo[]>;
   openSourcePicker: () => Promise<void>;
@@ -192,6 +198,7 @@ export type Api = {
   rawEncodeFrame: (id: string, data: ArrayBuffer) => Promise<{ ok: boolean }>;
   rawEncodeEnd: (id: string, wav?: ArrayBuffer) => Promise<{ ok: boolean; data?: ArrayBuffer }>;
   setRecordingState: (recording: boolean) => Promise<void>;
+  setRecordingPaused: (paused: boolean) => Promise<void>;
   // Tell main which desktopCapturer source the next getDisplayMedia call (used
   // for cursor-hidden capture) should resolve to.
   setPendingCaptureSource: (sourceId: string) => Promise<void>;

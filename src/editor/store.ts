@@ -6,10 +6,11 @@ import type { ZoomStyle } from './export';
 import { DEFAULT_BORDER, DEFAULT_BORDER_STYLE, normalizeBorder, type BorderId, type BorderStyle } from './borders';
 import { DEFAULT_FIELD_STYLE, type FieldStyle } from './shaders';
 import { computeTotalDuration } from './timeMapping';
+import { transitionRange, type TransitionStyle } from './timelineTransition';
 import defaultWallpaperUrl from '../../assets/wallpapers/wallpaper-00.jpg';
 
 export type AspectRatio = '16:9' | '4:3' | '1:1' | '9:16' | 'auto';
-export type LaneKind = 'zoom' | 'trim' | 'annotation' | 'speed' | 'magnify' | 'spotlight' | 'blur' | 'rotation' | 'scene' | 'titleCard';
+export type LaneKind = 'zoom' | 'trim' | 'annotation' | 'speed' | 'magnify' | 'spotlight' | 'blur' | 'rotation' | 'scene' | 'titleCard' | 'transition';
 export type TitleBackdrop = 'hideVideo' | 'blurVideo' | 'dimVideo' | 'overlay' | 'auraGlow' | 'spotlightPlate';
 export type TitleAnim = 'fadeBlur' | 'slideUp' | 'scalePop' | 'typewriter' | 'slowZoom' | 'wordStagger' | 'shimmer' | 'punchIn' | 'glitch';
 export type TypewriterSpeed = 'slow' | 'normal' | 'fast';
@@ -86,6 +87,7 @@ export type AnnotationStyle = {
 };
 
 export type LaneItem = {
+  transitionStyle?: TransitionStyle;
   id: string;
   kind: LaneKind;
   startMs: number;
@@ -946,6 +948,16 @@ export const useEditor = create<EditorState>((set, get) => ({
   addItem: (kind, atMs) => {
     const dur = Math.max(100, get().durationMs || 1000);
     const validAt = typeof atMs === 'number' && !isNaN(atMs) ? atMs : 0;
+
+    if (kind === 'transition') {
+      const range = transitionRange(validAt, dur, get().items);
+      if (!range) return;
+      const item: LaneItem = { id: crypto.randomUUID(), kind, ...range, transitionStyle: 'black' };
+      const existing = get().items.find(it => it.kind === kind && it.startMs < range.endMs && it.endMs > range.startMs);
+      if (existing) { get().selectItem(existing.id); return; }
+      set({ items: [...get().items, item], selectedItemId: item.id, playing: false });
+      return;
+    }
 
     if (kind === 'titleCard') {
       const desiredLen = 3000;

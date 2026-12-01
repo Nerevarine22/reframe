@@ -62,7 +62,8 @@ export default defineConfig({
         picker: path.resolve(__dirname, 'picker.html'),
         editor: path.resolve(__dirname, 'editor.html'),
         region: path.resolve(__dirname, 'region.html'),
-        update: path.resolve(__dirname, 'update.html')
+        update: path.resolve(__dirname, 'update.html'),
+        join: path.resolve(__dirname, 'join.html')
       }
     }
   },

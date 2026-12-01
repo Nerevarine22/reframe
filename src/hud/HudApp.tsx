@@ -19,13 +19,14 @@ import {
   MdKeyboardArrowUp,
   MdCheck,
   MdMouse,
-  MdFileUpload
+  MdFileUpload,
+  MdPause, MdPlayArrow, MdPlaylistAdd
 } from 'react-icons/md';
 import type { DesktopSource, Region } from '@shared/ipc';
 import { useT } from '../i18n';
 import { startRecording, type RecordingHandle } from './recording';
 
-type Phase = 'idle' | 'recording';
+type Phase = 'idle' | 'recording' | 'paused';
 
 function fmt(ms: number) {
   const s = Math.floor(ms / 1000);
@@ -64,8 +65,10 @@ export function HudApp() {
   const [openMenu, setOpenMenu] = useState<'mic' | 'cam' | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [elapsed, setElapsed] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [joinProgress, setJoinProgress] = useState<number | null>(null);
   const recorderRef = useRef<RecordingHandle | null>(null);
-  const startTsRef = useRef(0);
   const tickRef = useRef<number | null>(null);
   // Live webcam preview stream — opened the instant the user toggles the cam
   // icon (so the camera LED comes on immediately) and reused as the recording
@@ -220,7 +223,7 @@ export function HudApp() {
       // Different device (or first open) — close any existing then open new.
       // Don't yank the stream mid-recording even if the device changed; we'd
       // tear the recorder's data source out from under it.
-      if (current && phase === 'recording') return;
+      if (current && phase !== 'idle') return;
       closeCurrent();
 
       navigator.mediaDevices
@@ -244,7 +247,7 @@ export function HudApp() {
           console.warn('webcam preview failed', err);
           if (!cancelled) setCam(false);
         });
-    } else if (camStreamRef.current && phase !== 'recording') {
+    } else if (camStreamRef.current && phase === 'idle') {
       closeCurrent();
     }
     return () => {
@@ -265,11 +268,14 @@ export function HudApp() {
   }
 
   async function handleRecord() {
+    if (busyRef.current || recorderRef.current) return;
     if (!source) {
       await handlePickSource();
       return;
     }
     try {
+      busyRef.current = true;
+      setBusy(true);
       // Tell main which display is being recorded so the cursor path is
       // normalized against IT (not the primary) — matters on multi-monitor.
       await window.api.setPendingCaptureSource(source.id).catch(() => {});
@@ -285,66 +291,75 @@ export function HudApp() {
       });
       recorderRef.current = handle;
       requestedHideCursorRef.current = hideCursor;
-      startTsRef.current = Date.now();
+      setElapsed(0);
       setPhase('recording');
       // Tell main: hide the HUD on Linux + setContentProtection elsewhere.
-      window.api.setRecordingState(true);
+      await window.api.setRecordingState(true);
       tickRef.current = window.setInterval(() => {
-        setElapsed(Date.now() - startTsRef.current);
+        setElapsed(recorderRef.current?.elapsedMs() ?? 0);
       }, 250);
     } catch (err) {
       console.error('record start failed', err);
       alert(t('hud.recordFailed', { msg: (err as Error).message }));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => window.api.onVideoJoinProgress(setJoinProgress), []);
+
+  async function handlePause() {
+    const handle = recorderRef.current;
+    if (!handle || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      if (phase === 'paused') {
+        await handle.resume();
+        setPhase('recording');
+      } else {
+        setElapsed(handle.elapsedMs());
+        await handle.pause();
+        setPhase('paused');
+      }
+    } catch (error) {
+      alert((error as Error).message);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
   }
 
   async function handleStop() {
     const handle = recorderRef.current;
-    if (!handle) return;
-    if (tickRef.current) window.clearInterval(tickRef.current);
-    const result = await handle.stop();
-    recorderRef.current = null;
-    setPhase('idle');
-    setElapsed(0);
-    // Bring HUD back / drop content protection state.
-    window.api.setRecordingState(false);
-
-    const webcamBuf = result.webcamBlob ? await result.webcamBlob.arrayBuffer() : undefined;
-    // Was the OS cursor actually omitted? Only ever true when the main-process
-    // capture helper ran, on any platform — a fallback to Chromium's capture
-    // always leaves the pointer baked in, because getDisplayMedia has no way to
-    // drop it. Claiming otherwise makes the editor auto-enable the synthetic
-    // Smooth cursor ON TOP of a real one, so the export gets two cursors.
-    const cursorHidden = !!result.screenFilePath;
-    // Asked for a hidden cursor and didn't get one: the helper couldn't start
-    // (on Linux, a whole-screen grab needs PipeWire, which some sessions refuse
-    // — a single window uses ximagesrc and is unaffected). The recording is
-    // fine, but the pointer is baked into it, so the editor deliberately leaves
-    // the synthetic Smooth cursor OFF — enabling it would draw a second pointer
-    // beside the real one. Say so, rather than letting it read as the toggle
-    // having been ignored.
-    if (requestedHideCursorRef.current && !cursorHidden) alert(t('hud.cursorFallback'));
-    const saveMeta = {
-      durationMs: result.durationMs,
-      width: result.width,
-      height: result.height,
-      startedAt: result.startedAt,
-      webcamData: webcamBuf,
-      region: region ?? undefined,
-      hideCursor: cursorHidden,
-      mimeType: result.blob?.type,
-      webcamMimeType: result.webcamBlob?.type
-    };
-    // The cursor-hidden path already wrote the screen file to disk, so we
-    // reference it by path; the Chromium path hands over an in-memory blob.
-    const meta = result.screenFilePath
-      ? await window.api.saveRecordingFromFile(result.screenFilePath, saveMeta)
-      : await window.api.saveRecording(await result.blob!.arrayBuffer(), saveMeta);
-    await window.api.openEditor(meta);
+    if (!handle || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setJoinProgress(null);
+    try {
+      if (tickRef.current) window.clearInterval(tickRef.current);
+      const result = await handle.stop();
+      const recording = result.completedRecording;
+      if (!recording) throw new Error('Не отримано збережений запис.');
+      await window.api.setRecordingState(false);
+      if (requestedHideCursorRef.current && !recording.hideCursor) alert(t('hud.cursorFallback'));
+      await window.api.openEditor({ ...recording, region: region ?? undefined });
+      recorderRef.current = null;
+      setPhase('idle');
+      setElapsed(0);
+    } catch (error) {
+      setPhase('paused');
+      alert(`Не вдалося завершити запис: ${(error as Error).message}. Записані частини збережено; можна повторити завершення.`);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setJoinProgress(null);
+    }
   }
 
   async function handleRestart() {
-    if (phase !== 'recording') return;
+    if (phase === 'idle' || busyRef.current) return;
     await handleStop();
     setTimeout(() => handleRecord(), 200);
   }
@@ -355,7 +370,7 @@ export function HudApp() {
     ? truncate(source.name, 18)
     : t('hud.screen');
 
-  const recording = phase === 'recording';
+  const recording = phase !== 'idle';
   // A source (or an area) has been explicitly picked — the chip lights up.
   const sourceActive = !!source || !!region;
 
@@ -457,15 +472,23 @@ export function HudApp() {
         ) : (
           <>
             <StopButton onClick={handleStop} />
+            <IconBtn onClick={handlePause} title={phase === 'paused' ? 'Продовжити запис' : 'Пауза запису'}>
+              {phase === 'paused' ? <MdPlayArrow size={20} /> : <MdPause size={20} />}
+            </IconBtn>
             <IconBtn onClick={handleRestart} title={t('hud.restart')}>
               <MdRefresh size={16} />
             </IconBtn>
             <RecordingTimer ms={elapsed} />
+            {phase === 'paused' && <span className="no-drag px-2 text-xs text-amber-300">Пауза</span>}
           </>
         )}
 
         <Divider />
 
+        {busy && <span className="no-drag px-2 text-xs text-amber-200">{joinProgress === null ? 'Обробка…' : `Об’єднання ${joinProgress}%`}</span>}
+        <IconBtn onClick={() => { if (!recording) void window.api.openVideoJoiner(); }} title="Об’єднати відео">
+          <MdPlaylistAdd size={21} />
+        </IconBtn>
         <IconBtn onClick={() => window.api.openProjectFromPicker()} title={t('hud.openProject')}>
           <MdInsertDriveFile size={18} />
         </IconBtn>

@@ -1,12 +1,14 @@
 import { app, BrowserWindow, Menu, Tray, nativeImage, nativeTheme, clipboard, ipcMain, desktopCapturer, screen, shell, protocol, dialog, globalShortcut, session } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkForUpdates } from './updater';
 import { getWhisperModelStatus, downloadWhisperModel } from './captions/whisper';
 import { generateCaptions } from './captions/generate';
+import { joinVideos, probeVideo } from './videoJoin';
 
 // Custom scheme so the renderer (running on http://localhost:5173 in dev) can
 // load on-disk recordings without tripping webSecurity. Must be declared
@@ -24,7 +26,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // same folder in dev and prod (otherwise dev uses package.json `name` =
 // "reframe" and prod uses electron-builder `productName` = "Reframe", and a
 // dev build can't see prod-saved data).
-app.setName('Reframe');
+app.setName('Reframe Custom');
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
 const RENDERER_DIST = path.join(__dirname, '../dist');
@@ -787,6 +789,143 @@ ipcMain.handle('app:setTheme', (_evt, theme: 'dark' | 'light') => {
 
 ipcMain.handle('recording:meta', () => lastRecording);
 
+const joinerWindows = new Map<string, BrowserWindow>();
+const joinerInitialClips = new Map<number, import('../src/shared/ipc.js').RecordingMeta[]>();
+const joinJobs = new Map<number, AbortController>();
+
+ipcMain.handle('video:joinInitialClips', (evt) => joinerInitialClips.get(evt.sender.id) ?? []);
+
+ipcMain.handle('video:openJoiner', async (evt, recording?: import('../src/shared/ipc.js').RecordingMeta) => {
+  // The editor supplies its own current media, rather than the global most
+  // recently recorded file: several editors can be open at once.
+  if (recording) {
+    if (!recording.filePath || !fs.existsSync(recording.filePath)) throw new Error('Поточний запис не знайдено.');
+    for (const p of [recording.filePath, recording.webcamFilePath, recording.cursorFilePath]) {
+      if (p) allowMediaPath(p);
+    }
+  }
+  const key = recording ? path.resolve(recording.filePath) : 'standalone';
+  const existing = joinerWindows.get(key);
+  if (existing && !existing.isDestroyed()) { existing.show(); existing.focus(); return; }
+  const win = new BrowserWindow({
+    width: 780, height: 620, minWidth: 620, minHeight: 480,
+    title: 'Об’єднати відео — Reframe Custom', backgroundColor: '#111827',
+    autoHideMenuBar: true, icon: APP_ICON,
+    webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false }
+  });
+  joinerWindows.set(key, win);
+  const senderId = win.webContents.id;
+  joinerInitialClips.set(senderId, recording ? [recording] : []);
+  win.on('closed', () => {
+    joinJobs.get(senderId)?.abort();
+    joinerInitialClips.delete(senderId);
+    joinerWindows.delete(key);
+  });
+  loadHtml(win, 'join.html');
+  if (recording) win.setTitle('Додати відео до поточного запису — Reframe Custom');
+});
+
+ipcMain.handle('video:pickJoin', async (evt) => {
+  const win = BrowserWindow.fromWebContents(evt.sender) ?? undefined;
+  const picked = await dialog.showOpenDialog(win!, {
+    title: 'Додати відео або проєкти Reframe',
+    filters: [{ name: 'Відео / Reframe', extensions: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'json'] }],
+    properties: ['openFile', 'multiSelections']
+  });
+  if (picked.canceled) return [];
+  const result: import('../src/shared/ipc.js').RecordingMeta[] = [];
+  for (const file of picked.filePaths) {
+    let rec: import('../src/shared/ipc.js').RecordingMeta;
+    if (file.toLowerCase().endsWith('.json')) {
+      const project = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+      if (!project.recording?.filePath) throw new Error('Проєкт не містить відеозапису.');
+      rec = project.recording;
+    } else {
+      const info = await probeVideo(ffprobeBin(), file);
+      rec = { filePath: file, ...info, startedAt: Date.now() };
+    }
+    await fs.promises.access(rec.filePath);
+    for (const p of [rec.filePath, rec.webcamFilePath, rec.cursorFilePath]) if (p) allowMediaPath(p);
+    result.push(rec);
+  }
+  return result;
+});
+
+ipcMain.handle('video:cancelJoin', (evt) => { joinJobs.get(evt.sender.id)?.abort(); });
+
+ipcMain.handle('video:join', async (evt, recordings: import('../src/shared/ipc.js').RecordingMeta[], sessionSegments = false, transition: import('../src/shared/joinTransition').JoinTransition = 'cut') => {
+  if (!Array.isArray(recordings) || recordings.length < 1 || recordings.length > 500) throw new Error('Некоректний список відео.');
+  if (joinJobs.has(evt.sender.id)) throw new Error('Об’єднання вже триває.');
+  for (const rec of recordings) {
+    for (const p of [rec.filePath, rec.webcamFilePath, rec.cursorFilePath]) {
+      if (p && !allowedMediaPaths.has(path.resolve(p)) && !isInsideDir(recordingsTempDir, path.resolve(p))) {
+        throw new Error('Спочатку оберіть файл через вікно додавання відео.');
+      }
+    }
+  }
+  const controller = new AbortController();
+  joinJobs.set(evt.sender.id, controller);
+  const output = path.join(recordingsTempDir, `joined-${randomUUID()}.mp4`);
+  const webcamOutput = output.replace('.mp4', '-webcam.mp4');
+  const cursorOutput = output.replace('.mp4', '.cursor.json');
+  const progress = (percent: number) => {
+    if (!evt.sender.isDestroyed()) evt.sender.send('video:joinProgress', percent);
+  };
+  try {
+    const hasCam = recordings.every((r) => !!r.webcamFilePath);
+    const info = await joinVideos({
+      ffmpeg: ffmpegBin(), ffprobe: ffprobeBin(), inputs: recordings.map((r) => r.filePath), output,
+      transition: sessionSegments ? 'cut' : transition,
+      signal: controller.signal, progress: (p) => progress(Math.round(p * (hasCam ? 0.75 : 0.98)))
+    });
+    if (hasCam) await joinVideos({
+      ffmpeg: ffmpegBin(), ffprobe: ffprobeBin(), inputs: recordings.map((r) => r.webcamFilePath!), output: webcamOutput,
+      durationsMs: info.segmentDurationsMs,
+      transition: sessionSegments ? 'cut' : transition,
+      signal: controller.signal, progress: (p) => progress(75 + Math.round(p * 0.23))
+    });
+    const cursor: { samples: unknown[]; clicks: unknown[]; kinds: unknown[] } = { samples: [], clicks: [], kinds: [] };
+    let offset = 0;
+    for (let i = 0; i < recordings.length; i++) {
+      const rec = recordings[i];
+      if (rec.cursorFilePath) {
+        try {
+          const raw = JSON.parse(await fs.promises.readFile(rec.cursorFilePath, 'utf8'));
+          const data = Array.isArray(raw) ? { samples: raw } : raw;
+          for (const key of ['samples', 'clicks', 'kinds'] as const) {
+            const points = (data[key] ?? [])
+              .filter((p: { t: number }) => p.t >= (info.overlapsMs[i-1] ?? 0) / 2 && p.t < info.segmentDurationsMs[i] - (info.overlapsMs[i] ?? 0) / 2)
+              .map((p: { t: number }) => ({ ...p, t: p.t + offset }));
+            for (const point of points) cursor[key].push(point);
+          }
+        } catch { /* older videos may have no readable cursor sidecar */ }
+      }
+      offset += info.segmentDurationsMs[i] - (info.overlapsMs[i] ?? 0);
+    }
+    await fs.promises.writeFile(cursorOutput, JSON.stringify(cursor));
+    const result: import('../src/shared/ipc.js').RecordingMeta = {
+      filePath: output, webcamFilePath: hasCam ? webcamOutput : undefined, cursorFilePath: cursorOutput,
+      durationMs: info.durationMs, width: info.width, height: info.height,
+      startedAt: recordings[0].startedAt,
+      hideCursor: recordings.every((r) => r.hideCursor),
+      region: sessionSegments ? recordings[0].region : undefined
+    };
+    allowMediaPath(output);
+    if (hasCam) allowMediaPath(webcamOutput);
+    lastRecording = result;
+    progress(100);
+    // Segments stay on disk until the normal orphan sweep: if opening/saving
+    // the assembled project fails, the original capture is still recoverable.
+    return result;
+  } catch (error) {
+    for (const p of [output, webcamOutput, cursorOutput]) await fs.promises.rm(p, { force: true });
+    if (controller.signal.aborted) throw new Error('Об’єднання скасовано.');
+    throw error;
+  } finally {
+    joinJobs.delete(evt.sender.id);
+  }
+});
+
 let lastLoadedImage: import('../src/shared/ipc.js').ImageMeta | null = null;
 ipcMain.handle('image:lastLoaded', () => lastLoadedImage);
 
@@ -1192,6 +1331,10 @@ function ffmpegBin(): string {
 // ffprobe alongside the ffmpeg binary (ffmpeg-static ships ffprobe-static
 // separately, so fall back to a sibling 'ffprobe', then system 'ffprobe').
 function ffprobeBin(): string {
+  try {
+    const bundled = require('ffprobe-static').path?.replace('app.asar', 'app.asar.unpacked');
+    if (bundled && fs.existsSync(bundled)) return bundled;
+  } catch { /* fall back to system ffprobe */ }
   const ff = ffmpegBin();
   if (ff !== 'ffmpeg' && ff.includes(path.sep)) {
     const sibling = path.join(path.dirname(ff), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
@@ -1845,6 +1988,12 @@ ipcMain.handle('hud:setRecording', (_evt, recording: boolean) => {
     hudWindow.setContentProtection(true);
   }
   updateTrayMenu();
+});
+
+ipcMain.handle('hud:setRecordingPaused', (_evt, paused: boolean) => {
+  if (!isRecording) return;
+  if (paused) { stopCursorTracking(); stopClickTracking(); stopCursorKindTracking(); }
+  else { startCursorTracking(); startClickTracking(); startCursorKindTracking(); }
 });
 
 ipcMain.handle('cursor:load', async (_evt, filePath: string) => {
@@ -2585,7 +2734,7 @@ app.whenReady().then(async () => {
 
   // Resolve the three on-disk locations (see comments at the top of the file).
   recordingsTempDir = path.join(app.getPath('userData'), 'recordings');
-  const reframeUserDir = path.join(app.getPath('videos'), 'Reframe');
+  const reframeUserDir = path.join(app.getPath('videos'), 'Reframe Custom');
   projectsDir = path.join(reframeUserDir, 'Projects');
   exportsDir = path.join(reframeUserDir, 'Recordings');
   // Stills go to the OS PICTURES folder, resolved the same way recordings
@@ -2593,7 +2742,7 @@ app.whenReady().then(async () => {
   // ~/Pictures on macOS, so nothing is hardcoded per platform. Videos and
   // images living in the same folder is the thing users trip over, and a PNG
   // in a Videos directory never gets found again.
-  stillsDir = path.join(app.getPath('pictures'), 'Reframe');
+  stillsDir = path.join(app.getPath('pictures'), 'Reframe Custom');
   try {
     fs.mkdirSync(recordingsTempDir, { recursive: true });
     fs.mkdirSync(projectsDir, { recursive: true });
@@ -2601,7 +2750,7 @@ app.whenReady().then(async () => {
     fs.mkdirSync(stillsDir, { recursive: true });
   } catch (err) {
     console.warn('[main] user dirs uncreatable, falling back to temp/Reframe', err);
-    const fallbackDir = path.join(app.getPath('temp'), 'Reframe');
+    const fallbackDir = path.join(app.getPath('temp'), 'Reframe Custom');
     recordingsTempDir = path.join(fallbackDir, 'RecordingsTemp');
     projectsDir = path.join(fallbackDir, 'Projects');
     exportsDir = path.join(fallbackDir, 'Recordings');
@@ -2732,8 +2881,8 @@ app.whenReady().then(async () => {
   // recordingsTempDir that isn't referenced. Handles two failure modes:
   // (a) crash during a recording session (project file never got auto-saved),
   // (b) user manually deleted a project from their file manager.
-  await sweepOrphanRecordings();
-  await sweepOrphanProjects();
+  // Custom recording workflow retains raw clips and paused segments for
+  // recovery and later joining, including after a crash or an unsaved project.
 
   // Convenience global stop shortcut — works from any focused window.
   globalShortcut.register('CommandOrControl+Shift+0', () => {

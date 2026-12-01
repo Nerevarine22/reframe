@@ -517,6 +517,7 @@ export function EditorApp() {
             <span>{t('editor.uploadMediaShort')}</span>
           </button>
           <button onClick={handleLoadProject} className="rounded-xl border border-[var(--btn-squircle-border)] bg-[var(--btn-squircle)] px-3 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--btn-squircle-hover)] shadow-sm transition-all duration-150 active:scale-95">{t('editor.loadProject')}</button>
+          <button onClick={() => window.api.openVideoJoiner(useEditor.getState().recording ?? undefined)} className="rounded-xl border border-[var(--btn-squircle-border)] bg-[var(--btn-squircle)] px-3 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--btn-squircle-hover)]">Об’єднати відео</button>
           <button onClick={handleSaveProject} className="rounded-xl border border-[var(--btn-squircle-border)] bg-[var(--btn-squircle)] px-3 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--btn-squircle-hover)] shadow-sm transition-all duration-150 active:scale-95">{t('editor.saveProjectBtn')}</button>
           <Divider />
           {/* Always-available way to support the project, so the post-export

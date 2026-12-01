@@ -252,6 +252,14 @@ async function notifierCheck(interactive: boolean): Promise<void> {
 // so always give feedback; a background launch check stays quiet unless there's
 // an update. Safe to call from anywhere; a no-op in dev unless forced.
 export function checkForUpdates(_getWindow?: unknown, interactive = false): void {
+  // Upstream installers do not contain this fork's pause/join features.
+  if (app.getVersion().includes('custom')) {
+    if (interactive) {
+      const { dialog } = require('electron') as typeof import('electron');
+      void dialog.showMessageBox({ type: 'info', message: 'Reframe Custom', detail: 'Це окрема збірка з паузою та об’єднанням відео. Автоматичні оновлення з основного проєкту вимкнено.' });
+    }
+    return;
+  }
   if (!app.isPackaged && !process.env.REFRAME_FORCE_UPDATE_CHECK) {
     if (interactive) {
       // eslint-disable-next-line @typescript-eslint/no-var-requires

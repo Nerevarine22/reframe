@@ -19,8 +19,12 @@ export type RecordingOptions = {
 };
 
 import fixWebmDuration from 'fix-webm-duration';
+import type { RecordingMeta } from '@shared/ipc';
 
 export type RecordingHandle = {
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  elapsedMs: () => number;
   stop: () => Promise<{
     // Exactly one of `blob` (Chromium MediaRecorder path) or `screenFilePath`
     // (cursor-hidden path — the file already exists on disk) is set.
@@ -31,8 +35,65 @@ export type RecordingHandle = {
     width: number;
     height: number;
     startedAt: number;
+    completedRecording?: RecordingMeta;
   }>;
 };
+
+type CaptureHandle = Pick<RecordingHandle, 'stop'>;
+
+// End a real capture on pause, including native cursor-free capture. Nothing
+// from the paused interval is recorded. Each part is persisted immediately,
+// with its own cursor clock, and assembled only when the session finishes.
+export async function startRecording(opts: RecordingOptions): Promise<RecordingHandle> {
+  let active: CaptureHandle | null = await startSingleRecording(opts);
+  const segments: RecordingMeta[] = [];
+  let activeStart = Date.now();
+  let elapsed = 0;
+  let captureEnded = false;
+  let completed: RecordingMeta | null = null;
+  let pending: Awaited<ReturnType<CaptureHandle['stop']>> | null = null;
+  const persistActive = async () => {
+    if (!active) return;
+    if (!pending) {
+      if (!captureEnded) elapsed += Date.now() - activeStart;
+      captureEnded = true;
+      await window.api.setRecordingPaused(true);
+      pending = await active.stop();
+    }
+    const result = pending;
+    const meta = {
+      durationMs: result.durationMs, width: result.width, height: result.height,
+      startedAt: result.startedAt, hideCursor: !!result.screenFilePath,
+      mimeType: result.blob?.type, webcamMimeType: result.webcamBlob?.type,
+      webcamData: result.webcamBlob ? await result.webcamBlob.arrayBuffer() : undefined
+    };
+    const saved = result.screenFilePath
+      ? await window.api.saveRecordingFromFile(result.screenFilePath, meta)
+      : await window.api.saveRecording(await result.blob!.arrayBuffer(), meta);
+    segments.push(saved);
+    active = null;
+    pending = null;
+  };
+  return {
+    elapsedMs: () => elapsed + (active && !captureEnded ? Date.now() - activeStart : 0),
+    async pause() { await persistActive(); },
+    async resume() {
+      if (active) return;
+      active = await startSingleRecording(opts);
+      activeStart = Date.now();
+      captureEnded = false;
+      completed = null;
+      await window.api.setRecordingPaused(false);
+    },
+    async stop() {
+      if (completed) return { ...completed, screenFilePath: completed.filePath, completedRecording: completed };
+      await persistActive();
+      const recording = segments.length === 1 ? segments[0] : await window.api.joinRecordings(segments, true);
+      completed = recording;
+      return { ...recording, screenFilePath: recording.filePath, completedRecording: recording };
+    }
+  };
+}
 
 // MediaRecorder writes streaming WebM with no Duration element in the header,
 // so HTMLVideoElement.duration reads as Infinity and seeking/currentTime are
@@ -191,7 +252,7 @@ async function openHelperAudio(
 async function startHelperRecording(
   opts: RecordingOptions,
   started: { width: number; height: number; audioFromRenderer?: boolean }
-): Promise<RecordingHandle> {
+): Promise<CaptureHandle> {
   const mimeType = pickMime();
   const cam = opts.withCam ? await openWebcam(opts, mimeType) : null;
   // On Linux the helper captures audio itself; on Windows/macOS it can't, so we
@@ -245,7 +306,7 @@ async function startHelperRecording(
   };
 }
 
-export async function startRecording(opts: RecordingOptions): Promise<RecordingHandle> {
+async function startSingleRecording(opts: RecordingOptions): Promise<CaptureHandle> {
   const isWindow = opts.sourceId.startsWith('window:');
 
   // "Hide cursor": capture the screen OUTSIDE Chromium, in the main process.
@@ -294,8 +355,11 @@ export async function startRecording(opts: RecordingOptions): Promise<RecordingH
   const screenStream = await navigator.mediaDevices.getUserMedia(constraints);
 
   let combinedStream = screenStream;
+  let micStream: MediaStream | null = null;
+  let mixContext: AudioContext | null = null;
   if (opts.withMic) {
-    const micStream = await navigator.mediaDevices.getUserMedia({
+    try {
+    micStream = await navigator.mediaDevices.getUserMedia({
       audio: opts.micDeviceId ? { deviceId: { exact: opts.micDeviceId } } : true,
       video: false
     });
@@ -303,6 +367,7 @@ export async function startRecording(opts: RecordingOptions): Promise<RecordingH
     const audioTracks: MediaStreamTrack[] = [...screenStream.getAudioTracks(), ...micStream.getAudioTracks()];
     if (audioTracks.length > 0) {
       const ctx = new AudioContext();
+      mixContext = ctx;
       const dest = ctx.createMediaStreamDestination();
       audioTracks.forEach((t) => {
         const src = ctx.createMediaStreamSource(new MediaStream([t]));
@@ -311,6 +376,12 @@ export async function startRecording(opts: RecordingOptions): Promise<RecordingH
       tracks.push(...dest.stream.getAudioTracks());
     }
     combinedStream = new MediaStream(tracks);
+    } catch (error) {
+      screenStream.getTracks().forEach((t) => t.stop());
+      micStream?.getTracks().forEach((t) => t.stop());
+      void mixContext?.close();
+      throw error;
+    }
   }
 
   const settings = screenStream.getVideoTracks()[0].getSettings();
@@ -382,6 +453,8 @@ export async function startRecording(opts: RecordingOptions): Promise<RecordingH
 
       combinedStream.getTracks().forEach((t) => t.stop());
       screenStream.getTracks().forEach((t) => t.stop());
+      micStream?.getTracks().forEach((t) => t.stop());
+      await mixContext?.close().catch(() => {});
       // Only stop tracks on a stream we own; a borrowed preview stream keeps
       // running so the camera LED stays lit between sessions.
       if (ownsCamStream) camStream?.getTracks().forEach((t) => t.stop());

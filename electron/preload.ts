@@ -2,6 +2,16 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { Api, DesktopSource, RecordingMeta, RegionSelection } from '../src/shared/ipc.js';
 
 const api: Api = {
+  openVideoJoiner: (recording) => ipcRenderer.invoke('video:openJoiner', recording),
+  getVideoJoinInitialClips: () => ipcRenderer.invoke('video:joinInitialClips'),
+  pickJoinVideos: () => ipcRenderer.invoke('video:pickJoin'),
+  joinRecordings: (recordings, sessionSegments, transition) => ipcRenderer.invoke('video:join', recordings, sessionSegments, transition),
+  cancelVideoJoin: () => ipcRenderer.invoke('video:cancelJoin'),
+  onVideoJoinProgress: (cb) => {
+    const handler = (_e: unknown, percent: number) => cb(percent);
+    ipcRenderer.on('video:joinProgress', handler);
+    return () => ipcRenderer.off('video:joinProgress', handler);
+  },
   getSources: () => ipcRenderer.invoke('sources:get'),
   getDisplays: () => ipcRenderer.invoke('displays:get'),
   openSourcePicker: () => ipcRenderer.invoke('picker:open'),
@@ -58,6 +68,7 @@ const api: Api = {
   rawEncodeFrame: (id, data) => ipcRenderer.invoke('export:rawFrame', id, data),
   rawEncodeEnd: (id, wav) => ipcRenderer.invoke('export:rawEnd', id, wav),
   setRecordingState: (recording) => ipcRenderer.invoke('hud:setRecording', recording),
+  setRecordingPaused: (paused) => ipcRenderer.invoke('hud:setRecordingPaused', paused),
   setPendingCaptureSource: (sourceId) => ipcRenderer.invoke('capture:setPendingSource', sourceId),
   platform: process.platform,
   ffcapStart: (opts) => ipcRenderer.invoke('ffcap:start', opts),

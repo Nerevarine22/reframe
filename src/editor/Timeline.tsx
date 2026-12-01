@@ -5,6 +5,7 @@ import { isTextEntry } from './textEntry';
 import { useT } from '../i18n';
 
 const LANES: { kind: LaneKind; label: string; key: string; icon: LucideIcon; color: string; chip: string }[] = [
+  { kind: 'transition', label: 'Transition', key: 'V', icon: Film, color: 'border-cyan-400', chip: 'bg-cyan-500/30' },
   { kind: 'titleCard', label: 'Scene Text', key: 'X', icon: Heading, color: 'border-indigo-400', chip: 'bg-indigo-500/30' },
   { kind: 'scene', label: 'Animations', key: 'D', icon: Film, color: 'border-teal-400', chip: 'bg-teal-500/30' },
   { kind: 'zoom', label: 'Zoom', key: 'Z', icon: ZoomIn, color: 'border-[var(--accent)]', chip: 'bg-[var(--accent)]/30' },
@@ -111,6 +112,7 @@ export function Timeline() {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const map: Record<string, LaneKind> = { z: 'zoom', t: 'trim', a: 'annotation', s: 'speed', m: 'magnify', l: 'spotlight', b: 'blur', r: 'rotation', d: 'scene', x: 'titleCard', h: 'titleCard' };
       const k = e.key.toLowerCase();
+      if (k === 'v') { e.preventDefault(); addItem('transition', currentMs); return; }
       // Shift+L / Shift+M apply a cursor-tracked spotlight/magnify to the WHOLE
       // video (bare L / M still drop a region on part of it).
       if (e.shiftKey && (k === 'l' || k === 'm')) {
@@ -244,7 +246,7 @@ export function Timeline() {
   // actually in it and the preview keeps the rest.
   const laneRows = LANES.map((lane) => ({ lane, laneItems: items.filter((it) => it.kind === lane.kind) }));
   const activeRows = laneRows.filter((r) => r.laneItems.length > 0);
-  const emptyLanes = laneRows.filter((r) => r.laneItems.length === 0).map((r) => r.lane);
+  const emptyLanes = laneRows.filter((r) => r.laneItems.length === 0 && r.lane.kind !== 'transition').map((r) => r.lane);
 
   return (
     <div className="flex flex-col overflow-hidden rounded-2xl border border-[var(--card-border)] bg-[var(--card)] shadow-2xl">
@@ -254,6 +256,8 @@ export function Timeline() {
             {formatTime(currentMs)} / {formatTime(durationMs)}
           </span>
           <AspectSelector />
+          <button type="button" className="shrink-0 rounded-lg border border-cyan-500/40 px-2 py-1 text-[var(--text)] hover:bg-cyan-500/20"
+            title={t('tl.transitionAt')} onClick={() => addItem('transition', currentMs)}>+ {t('tl.transition')}</button>
           <span className="text-[11px] text-[var(--faint)]">{t('tl.addHint')}</span>
         </div>
         <div className="flex items-center gap-2 text-[11px]">
@@ -631,6 +635,7 @@ function ItemChip({
     item.kind === 'magnify' ? t('tl.magnify') :
     item.kind === 'spotlight' ? t('tl.spotlight') :
     item.kind === 'blur' ? t('tl.blur') :
+    item.kind === 'transition' ? t('tl.transition.' + (item.transitionStyle ?? 'black')) :
     item.kind === 'scene' ? `✨ ${t(`side.scene.${item.scene ?? 'heroFlyIn'}`)}` :
     item.kind === 'rotation' ? `⟳ ${[item.tiltX, item.tiltY, item.spinZ].map((d) => `${Math.round(d ?? 0)}°`).join(' ')}` :
     item.kind === 'annotation' ? (item.text?.trim() || t('tl.annotationPlaceholder')) :
@@ -769,7 +774,12 @@ function SelectedItemInspector() {
 
   return (
     <div className="flex items-center gap-3 border-b border-[var(--card-border)] bg-[var(--strip-bg)] px-3.5 py-2 text-xs">
-      <span className="font-semibold uppercase tracking-wider text-[var(--text)] text-[11px]">{item.kind === 'titleCard' ? t('tl.titleCard') : item.kind}</span>
+      <span className="font-semibold uppercase tracking-wider text-[var(--text)] text-[11px]">{t('tl.' + item.kind)}</span>
+      {item.kind === 'transition' && <select value={item.transitionStyle ?? 'black'} aria-label={t('tl.transition')}
+        className="rounded-lg bg-[var(--card)] px-2 py-1 text-[var(--text)]"
+        onChange={e => useEditor.getState().updateItem(item.id, { transitionStyle: e.target.value as LaneItem['transitionStyle'] })}>
+        {(['black', 'white', 'curtain'] as const).map(style => <option key={style} value={style}>{t('tl.transition.' + style)}</option>)}
+      </select>}
       <span className="font-mono text-[var(--muted)] text-[11px] px-2 py-0.5 rounded-lg bg-[var(--fill)] border border-[var(--stroke)]">
         {formatTime(item.startMs)} → {formatTime(item.endMs)}
       </span>
